@@ -30,12 +30,15 @@ pub struct ReclaimDividends<'info> {
     pub distributor: Account<'info, MerkleDistributor>,
 
     /// Reclaimer account storing the wallet address.
+    // The wallet address is the default public key until the first proposal is accepted.
+    // The default public key is the System Program, which cannot sign a transfer out.
     #[account(
         seeds = [
             constants::RECLAIMER_SEED,
             access_control.key().as_ref()
         ],
         bump,
+        constraint = reclaimer.wallet_address != Pubkey::default() @ DividendsErrorCode::Unauthorized,
     )]
     pub reclaimer: Account<'info, Reclaimer>,
 
