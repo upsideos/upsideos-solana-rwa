@@ -7843,6 +7843,7 @@ dependencies = [
  "solana-program",
  "solana-program-test",
  "solana-sdk",
+ "spl-pod",
  "spl-token-2022",
  "tokenlock-accounts",
  "transfer-restrictions",
