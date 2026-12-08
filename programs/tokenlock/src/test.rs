@@ -1407,3 +1407,5 @@ fn test_cancel_timelock() {
         Context::new(&program_id, &mut accounts, remaining_accounts, bumps);
     assert_eq!(tokenlock::cancel_timelock(ctx, timelock_id).is_ok(), true);
 }
+
+mod frozen_wallet_release;
