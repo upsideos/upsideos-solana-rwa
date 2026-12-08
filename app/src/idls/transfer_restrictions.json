@@ -1499,7 +1499,28 @@
         },
         {
           "name": "group",
-          "writable": true
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  114,
+                  103
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "transfer_restriction_data"
+              },
+              {
+                "kind": "account",
+                "path": "security_associated_account.group",
+                "account": "SecurityAssociatedAccount"
+              }
+            ]
+          }
         },
         {
           "name": "holder",
@@ -1507,7 +1528,29 @@
         },
         {
           "name": "holder_group",
-          "writable": true
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  114,
+                  104,
+                  103
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "holder"
+              },
+              {
+                "kind": "account",
+                "path": "group.id",
+                "account": "TransferRestrictionGroup"
+              }
+            ]
+          }
         },
         {
           "name": "security_token"

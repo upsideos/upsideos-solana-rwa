@@ -1505,7 +1505,28 @@ export type TransferRestrictions = {
         },
         {
           name: "group";
-          writable: true
+          writable: true;
+          pda: {
+            seeds: [
+              {
+                kind: "const";
+                value: [
+                  116,
+                  114,
+                  103
+                ]
+              },
+              {
+                kind: "account";
+                path: "transferRestrictionData"
+              },
+              {
+                kind: "account";
+                path: "security_associated_account.group";
+                account: "securityAssociatedAccount"
+              }
+            ]
+          }
         },
         {
           name: "holder";
@@ -1513,7 +1534,29 @@ export type TransferRestrictions = {
         },
         {
           name: "holderGroup";
-          writable: true
+          writable: true;
+          pda: {
+            seeds: [
+              {
+                kind: "const";
+                value: [
+                  116,
+                  114,
+                  104,
+                  103
+                ]
+              },
+              {
+                kind: "account";
+                path: "holder"
+              },
+              {
+                kind: "account";
+                path: "group.id";
+                account: "transferRestrictionGroup"
+              }
+            ]
+          }
         },
         {
           name: "securityToken"
