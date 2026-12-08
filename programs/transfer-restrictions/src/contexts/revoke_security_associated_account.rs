@@ -3,11 +3,14 @@ use anchor_lang::prelude::*;
 use anchor_spl::token_interface::{Mint, TokenAccount};
 
 use crate::{
-    HolderGroup, SecurityAssociatedAccount, TransferRestrictionData, TransferRestrictionGroup,
-    TransferRestrictionHolder, SECURITY_ASSOCIATED_ACCOUNT_PREFIX,
-    TRANSFER_RESTRICTION_DATA_PREFIX,
+    errors::TransferRestrictionsError, HolderGroup, SecurityAssociatedAccount,
+    TransferRestrictionData, TransferRestrictionGroup, TransferRestrictionHolder,
+    SECURITY_ASSOCIATED_ACCOUNT_PREFIX, TRANSFER_RESTRICTION_DATA_PREFIX,
+    TRANSFER_RESTRICTION_GROUP_PREFIX, TRANSFER_RESTRICTION_HOLDER_GROUP_PREFIX,
 };
 
+// The group, holder and holder group must be the records of the closed wallet.
+// The instruction decreases their counts.
 #[derive(Accounts)]
 #[instruction()]
 pub struct RevokeSecurityAssociatedAccount<'info> {
@@ -18,9 +21,17 @@ pub struct RevokeSecurityAssociatedAccount<'info> {
         &associated_token_account.key().to_bytes(),
       ],
       bump,
+      constraint = security_associated_account.holder == Some(holder.key()) @ TransferRestrictionsError::InvalidPDA,
+      constraint = security_associated_account.group == group.id @ TransferRestrictionsError::InvalidPDA,
     )]
     pub security_associated_account: Account<'info, SecurityAssociatedAccount>,
     #[account(mut,
+      seeds = [
+        TRANSFER_RESTRICTION_GROUP_PREFIX.as_bytes(),
+        &transfer_restriction_data.key().to_bytes(),
+        &security_associated_account.group.to_le_bytes(),
+      ],
+      bump,
       constraint = group.transfer_restriction_data == transfer_restriction_data.key(),
     )]
     pub group: Account<'info, TransferRestrictionGroup>,
@@ -29,6 +40,12 @@ pub struct RevokeSecurityAssociatedAccount<'info> {
     )]
     pub holder: Account<'info, TransferRestrictionHolder>,
     #[account(mut,
+      seeds = [
+        TRANSFER_RESTRICTION_HOLDER_GROUP_PREFIX.as_bytes(),
+        &holder.key().to_bytes(),
+        &group.id.to_le_bytes(),
+      ],
+      bump,
       constraint = holder_group.group == group.id,
       constraint = holder_group.holder == holder.key(),
     )]
