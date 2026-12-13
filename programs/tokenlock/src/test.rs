@@ -1407,3 +1407,496 @@ fn test_cancel_timelock() {
         Context::new(&program_id, &mut accounts, remaining_accounts, bumps);
     assert_eq!(tokenlock::cancel_timelock(ctx, timelock_id).is_ok(), true);
 }
+
+// A grant the program has accepted must keep a working split.
+// The holder can withdraw the vested part.
+// The canceler can take back the part that is still locked.
+// A finished schedule pays the exact grant.
+#[derive(Clone, Copy)]
+enum ReleaseWindow {
+    BeforeFirstRelease,
+    DuringRelease { elapsed_periods: u64 },
+    ScheduleComplete,
+}
+
+fn expected_unlocked(
+    commencement: u64,
+    now: u64,
+    amount: u64,
+    release_count: u32,
+    delay: u64,
+    bips: u32,
+    period: u64,
+) -> u64 {
+    if commencement > now {
+        return 0;
+    }
+    let elapsed = now.checked_sub(commencement).unwrap();
+    let spans = release_count.checked_sub(1).unwrap() as u64;
+    let full_after = delay
+        .checked_add(period.checked_mul(spans).unwrap())
+        .unwrap();
+    if elapsed >= full_after {
+        return amount;
+    }
+    let Some(after_delay) = elapsed.checked_sub(delay) else {
+        return 0;
+    };
+    let mut unlocked = (amount as u128)
+        .checked_mul(bips as u128)
+        .unwrap()
+        .checked_div(TimelockData::BIPS_PRECISION as u128)
+        .unwrap();
+    if after_delay >= period && spans > 0 {
+        let additional = after_delay / period;
+        let still_locked = (amount as u128).checked_sub(unlocked).unwrap();
+        unlocked = unlocked
+            .checked_add(
+                still_locked
+                    .checked_mul(additional as u128)
+                    .unwrap()
+                    .checked_div(spans as u128)
+                    .unwrap(),
+            )
+            .unwrap();
+    }
+    u64::try_from(unlocked).unwrap()
+}
+
+fn put_u64(data: &mut [u8], offset: usize, value: u64) {
+    data[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_pubkey(data: &mut [u8], offset: usize, key: &Pubkey) {
+    data[offset..offset + PUBKEY_BYTES].copy_from_slice(key.as_ref());
+}
+
+fn set_token_mint(account: &mut SolanaAccount, mint: &Pubkey) {
+    let mut token = TokenAccount::unpack(&account.data).unwrap();
+    token.mint = *mint;
+    TokenAccount::pack(token, &mut account.data).unwrap();
+}
+
+fn grant_row(stored: &Timelock, cancelable: bool) -> Timelock {
+    let mut timelock = stored.clone();
+    timelock.tokens_transferred = 0;
+    timelock.cancelable_by = [0; 10];
+    timelock.cancelable_by_count = if cancelable { 1 } else { 0 };
+    timelock
+}
+
+// Create one schedule and mint one grant through the program instructions.
+// Copy the account bytes out. Later calls load those bytes and run withdraw and cancel.
+fn prepare_grant(
+    release_count: u32,
+    bips: u32,
+    period: u64,
+    amount: u64,
+    window: ReleaseWindow,
+) -> (Vec<u8>, Timelock, u64) {
+    let mut schedule_fixture = TestFixture::default();
+    let program_id = schedule_fixture.program_id;
+    let mint_key = schedule_fixture.mint_address.0;
+    let max_delay = period
+        .saturating_mul(release_count as u64)
+        .saturating_add(period)
+        .saturating_add(86_400);
+    put_pubkey(
+        &mut schedule_fixture.tokenlock_account.1.data,
+        TokenLockData::MINT_ADDRESS_OFFSET,
+        &mint_key,
+    );
+    put_u64(
+        &mut schedule_fixture.tokenlock_account.1.data,
+        TokenLockData::MAX_RELEASE_DELAY_OFFSET,
+        max_delay,
+    );
+    put_u64(
+        &mut schedule_fixture.tokenlock_account.1.data,
+        TokenLockData::MIN_TIMELOCK_AMOUNT_OFFSET,
+        1,
+    );
+
+    let delay = 0u64;
+    {
+        let tokenlock_info = schedule_fixture.tokenlock_account.into_account_info();
+        let mut authority_info = schedule_fixture.authority.into_account_info();
+        let role_info = schedule_fixture.authority_wallet_role.into_account_info();
+        let access_info = schedule_fixture.access_control.into_account_info();
+        let mut accounts = TestFixture::create_release_schedule(
+            tokenlock_info,
+            &mut authority_info,
+            &role_info,
+            &access_info,
+        )
+        .expect("schedule accounts");
+        let bumps = ManagementTokenlockBumps::default();
+        let ctx: Context<ManagementTokenlock> =
+            Context::new(&program_id, &mut accounts, &[], bumps);
+        tokenlock::create_release_schedule(ctx, UUID, release_count, delay, bips, period)
+            .expect("admin can create this schedule");
+    }
+
+    let now = utils::get_unix_timestamp();
+    let commencement = match window {
+        ReleaseWindow::BeforeFirstRelease => now.checked_add(period).unwrap(),
+        ReleaseWindow::DuringRelease { elapsed_periods } => now
+            .checked_sub(elapsed_periods.checked_mul(period).unwrap())
+            .unwrap()
+            .checked_sub(period / 2)
+            .unwrap(),
+        ReleaseWindow::ScheduleComplete => now
+            .checked_sub(period.checked_mul(release_count as u64).unwrap())
+            .unwrap(),
+    };
+
+    let stored = {
+        let tokenlock_info = schedule_fixture.tokenlock_account.into_account_info();
+        let mut mint_fixture = TestFixture::default();
+        let dummy_tokenlock = mint_fixture.tokenlock_account.into_account_info();
+        let escrow_info = mint_fixture.escrow_account.into_account_info();
+        let timelock_info = mint_fixture.timelock_account.into_account_info();
+        let mut authority_info = mint_fixture.authority.into_account_info();
+        let role_info = mint_fixture.authority_wallet_role.into_account_info();
+        let access_info = schedule_fixture.access_control.into_account_info();
+        let mint_info = mint_fixture.mint_address.into_account_info();
+        let to_info = mint_fixture.to.into_account_info();
+        let token_program_info = mint_fixture.token_program.into_account_info();
+        let access_program_info = mint_fixture.access_control_program.into_account_info();
+        let pda_info = mint_fixture.pda_account.into_account_info();
+        let system_info = mint_fixture.system_program.into_account_info();
+        let mut accounts = TestFixture::mint_release_schedule(
+            &escrow_info,
+            &dummy_tokenlock,
+            &timelock_info,
+            &mut authority_info,
+            &role_info,
+            &access_info,
+            &mint_info,
+            to_info,
+            &token_program_info,
+            &access_program_info,
+            pda_info,
+            &system_info,
+        )
+        .expect("mint accounts");
+        accounts.tokenlock_account = tokenlock_info;
+        let bumps = MintReleaseScheduleBumps::default();
+        let ctx: Context<MintReleaseSchedule> =
+            Context::new(&program_id, &mut accounts, &[], bumps);
+        tokenlock::mint_release_schedule(
+            ctx,
+            UUID,
+            amount,
+            commencement,
+            0,
+            vec![Pubkey::new_unique()],
+        )
+        .expect("reserve admin can mint this grant");
+        let stored = accounts.timelock_account.timelocks[0].clone();
+        assert_eq!(stored.total_amount, amount);
+        assert_eq!(stored.commencement_timestamp, commencement);
+        assert_eq!(stored.schedule_id, 0);
+        assert_eq!(stored.tokens_transferred, 0);
+        stored
+    };
+
+    let bytes = schedule_fixture.tokenlock_account.1.data.clone();
+    (bytes, stored, commencement)
+}
+
+fn load_schedule(account: &mut SolanaAccount, bytes: &[u8], restrictions: &Pubkey) {
+    assert_eq!(account.data.len(), bytes.len());
+    account.data.copy_from_slice(bytes);
+    put_pubkey(
+        &mut account.data,
+        TokenLockData::TRANSFER_RESTRICTIONS_DATA_OFFSET,
+        restrictions,
+    );
+}
+
+fn restore_schedule(info: &AccountInfo, bytes: &[u8], restrictions: &Pubkey) {
+    let mut data = info.try_borrow_mut_data().unwrap();
+    data[..bytes.len()].copy_from_slice(bytes);
+    put_pubkey(
+        &mut data,
+        TokenLockData::TRANSFER_RESTRICTIONS_DATA_OFFSET,
+        restrictions,
+    );
+}
+
+fn exercise_release_window(
+    release_count: u32,
+    bips: u32,
+    period: u64,
+    amount: u64,
+    window: ReleaseWindow,
+) {
+    let (bytes, stored, commencement) = prepare_grant(release_count, bips, period, amount, window);
+    let delay = 0u64;
+    let now = utils::get_unix_timestamp();
+    let expected = expected_unlocked(
+        commencement,
+        now,
+        amount,
+        release_count,
+        delay,
+        bips,
+        period,
+    );
+    match window {
+        ReleaseWindow::BeforeFirstRelease => {
+            assert_eq!(expected, 0);
+        }
+        ReleaseWindow::DuringRelease { elapsed_periods } => {
+            assert!(expected > 0 && expected < amount);
+            let after = now.checked_sub(commencement).unwrap();
+            let additional = after / period;
+            let bips_product = (amount as u128).saturating_mul(bips as u128);
+            let period_product = (amount as u128).saturating_mul(additional as u128);
+            assert!(
+                bips_product > u64::MAX as u128 || period_product > u64::MAX as u128,
+                "the case must overflow a 64-bit release multiply"
+            );
+            assert_eq!(additional, elapsed_periods);
+        }
+        ReleaseWindow::ScheduleComplete => {
+            assert_eq!(expected, amount);
+        }
+    }
+
+    let mut holder = TestFixture::default();
+    let program_id = holder.program_id;
+    let mint_key = holder.mint_address.0;
+    let restrictions = holder.transfer_restrictions_data.0;
+    set_token_mint(&mut holder.to.1, &mint_key);
+    load_schedule(&mut holder.tokenlock_account.1, &bytes, &restrictions);
+    let tokenlock_info = holder.tokenlock_account.into_account_info();
+    let escrow_info = holder.escrow_account.into_account_info();
+    let timelock_info = holder.timelock_account.into_account_info();
+    let mut authority_info = holder.authority.into_account_info();
+    let pda_info = holder.pda_account.into_account_info();
+    let to_info = holder.to.into_account_info();
+    let mint_info = holder.mint_address.into_account_info();
+    let token_program_info = holder.token_program.into_account_info();
+    let restrictions_program_info = holder.transfer_restrictions_program.into_account_info();
+    let authority_account_info = holder.authority_account.into_account_info();
+    let saa_from = holder.security_associated_account_from.into_account_info();
+    let saa_to = holder.security_associated_account_to.into_account_info();
+    let rule_info = holder.transfer_rule.into_account_info();
+    let restriction_info = holder.transfer_restrictions_data.into_account_info();
+    let mut accounts = TestFixture::transfer(
+        &escrow_info,
+        tokenlock_info,
+        &timelock_info,
+        pda_info,
+        &mut authority_info,
+        &to_info,
+        &mint_info,
+        &token_program_info,
+        &restrictions_program_info,
+        authority_account_info,
+        &saa_from,
+        &saa_to,
+        &rule_info,
+    )
+    .expect("transfer accounts");
+    accounts.timelock_account.target_account = accounts.authority.key();
+    accounts
+        .timelock_account
+        .timelocks
+        .push(grant_row(&stored, false));
+    let remaining: &[AccountInfo] = &[restriction_info];
+    let bumps = TransferFromBumps::default();
+    let ctx: Context<TransferFrom> = Context::new(&program_id, &mut accounts, remaining, bumps);
+    if expected == 0 {
+        assert!(
+            tokenlock::transfer(ctx, 1).is_err(),
+            "nothing is vested before the first release"
+        );
+    } else {
+        tokenlock::transfer(ctx, expected).expect("holder withdraws the vested balance");
+        assert_eq!(
+            accounts.timelock_account.timelocks[0].tokens_transferred,
+            expected
+        );
+    }
+
+    let mut one_lockup = TestFixture::default();
+    let restrictions = one_lockup.transfer_restrictions_data.0;
+    set_token_mint(&mut one_lockup.to.1, &mint_key);
+    load_schedule(&mut one_lockup.tokenlock_account.1, &bytes, &restrictions);
+    let dummy_tokenlock = one_lockup.tokenlock_account.into_account_info();
+    let escrow_info = one_lockup.escrow_account.into_account_info();
+    let timelock_info = one_lockup.timelock_account.into_account_info();
+    let mut authority_info = one_lockup.authority.into_account_info();
+    let pda_info = one_lockup.pda_account.into_account_info();
+    let to_info = one_lockup.to.into_account_info();
+    let mint_info = one_lockup.mint_address.into_account_info();
+    let token_program_info = one_lockup.token_program.into_account_info();
+    let restrictions_program_info = one_lockup.transfer_restrictions_program.into_account_info();
+    let authority_account_info = one_lockup.authority_account.into_account_info();
+    let saa_from = one_lockup
+        .security_associated_account_from
+        .into_account_info();
+    let saa_to = one_lockup
+        .security_associated_account_to
+        .into_account_info();
+    let rule_info = one_lockup.transfer_rule.into_account_info();
+    let restriction_info = one_lockup.transfer_restrictions_data.into_account_info();
+    let mut accounts = TestFixture::transfer_timelock(
+        &escrow_info,
+        &dummy_tokenlock,
+        &timelock_info,
+        pda_info,
+        &mut authority_info,
+        &to_info,
+        &mint_info,
+        &token_program_info,
+        &restrictions_program_info,
+        authority_account_info,
+        &saa_from,
+        &saa_to,
+        &rule_info,
+    )
+    .expect("transfer timelock accounts");
+    restore_schedule(&accounts.tokenlock_account, &bytes, &restrictions);
+    accounts.timelock_account.target_account = accounts.authority.key();
+    accounts
+        .timelock_account
+        .timelocks
+        .push(grant_row(&stored, false));
+    let remaining: &[AccountInfo] = &[restriction_info];
+    let bumps = TransferTimelockBumps::default();
+    let ctx: Context<TransferTimelock> = Context::new(&program_id, &mut accounts, remaining, bumps);
+    if expected == 0 {
+        assert!(tokenlock::transfer_timelock(ctx, 1, 0).is_err());
+    } else {
+        tokenlock::transfer_timelock(ctx, expected, 0).expect("holder withdraws one vested lockup");
+        assert_eq!(
+            accounts.timelock_account.timelocks[0].tokens_transferred,
+            expected
+        );
+    }
+
+    let mut cancel_fixture = TestFixture::default();
+    let restrictions = cancel_fixture.transfer_restrictions_data.0;
+    set_token_mint(&mut cancel_fixture.reclaimer.1, &mint_key);
+    set_token_mint(&mut cancel_fixture.target_assoc.1, &mint_key);
+    load_schedule(
+        &mut cancel_fixture.tokenlock_account.1,
+        &bytes,
+        &restrictions,
+    );
+    let dummy_tokenlock = cancel_fixture.tokenlock_account.into_account_info();
+    let escrow_info = cancel_fixture.escrow_account.into_account_info();
+    let timelock_info = cancel_fixture.timelock_account.into_account_info();
+    let target_info = cancel_fixture.target.into_account_info();
+    let pda_info = cancel_fixture.pda_account.into_account_info();
+    let mut authority_info = cancel_fixture.authority.into_account_info();
+    let reclaimer_info = cancel_fixture.reclaimer.into_account_info();
+    let target_assoc_info = cancel_fixture.target_assoc.into_account_info();
+    let mint_info = cancel_fixture.mint_address.into_account_info();
+    let token_program_info = cancel_fixture.token_program.into_account_info();
+    let restrictions_program_info = cancel_fixture
+        .transfer_restrictions_program
+        .into_account_info();
+    let saa_from = cancel_fixture
+        .security_associated_account_from
+        .into_account_info();
+    let saa_to = cancel_fixture
+        .security_associated_account_to
+        .into_account_info();
+    let rule_info = cancel_fixture.transfer_rule.into_account_info();
+    let restriction_info = cancel_fixture
+        .transfer_restrictions_data
+        .into_account_info();
+    let mut accounts = TestFixture::cancel_timelock(
+        &escrow_info,
+        &dummy_tokenlock,
+        &timelock_info,
+        target_info,
+        pda_info,
+        &mut authority_info,
+        &reclaimer_info,
+        &target_assoc_info,
+        &mint_info,
+        &token_program_info,
+        &restrictions_program_info,
+        &saa_from,
+        &saa_to,
+        &rule_info,
+    )
+    .expect("cancel accounts");
+    restore_schedule(&accounts.tokenlock_account, &bytes, &restrictions);
+    let canceler = accounts.authority.key();
+    accounts.timelock_account.cancelables.push(canceler);
+    accounts
+        .timelock_account
+        .timelocks
+        .push(grant_row(&stored, true));
+    let remaining: &[AccountInfo] = &[restriction_info];
+    let bumps = CancelTimelockBumps::default();
+    let ctx: Context<CancelTimelock> = Context::new(&program_id, &mut accounts, remaining, bumps);
+    if expected == amount {
+        assert!(
+            tokenlock::cancel_timelock(ctx, 0).is_err(),
+            "a finished grant has no locked balance to reclaim"
+        );
+    } else {
+        tokenlock::cancel_timelock(ctx, 0).expect("canceler reclaims the locked balance");
+        assert_eq!(
+            accounts.timelock_account.timelocks[0].tokens_transferred,
+            amount
+        );
+    }
+}
+
+#[test]
+fn release_overflow_before_first_release_cancel_reclaims_grant() {
+    // 1e18 raw units is 1_000_000_000 whole tokens on a 9 decimal mint.
+    exercise_release_window(
+        24,
+        0,
+        3_600,
+        1_000_000_000_000_000_000,
+        ReleaseWindow::BeforeFirstRelease,
+    );
+}
+
+#[test]
+fn release_overflow_during_vest_withdraw_and_cancel_work() {
+    exercise_release_window(
+        24,
+        0,
+        3_600,
+        1_000_000_000_000_000_000,
+        ReleaseWindow::DuringRelease {
+            elapsed_periods: 19,
+        },
+    );
+}
+
+#[test]
+fn release_overflow_initial_portion_withdraw_and_cancel_work() {
+    let bips = 5_000u32;
+    let amount = u64::MAX / (bips as u64) + 1;
+    exercise_release_window(
+        4,
+        bips,
+        3_600,
+        amount,
+        ReleaseWindow::DuringRelease { elapsed_periods: 0 },
+    );
+}
+
+#[test]
+fn release_overflow_finished_schedule_pays_grant_and_cancel_finds_none() {
+    exercise_release_window(
+        24,
+        0,
+        3_600,
+        1_000_000_000_000_000_000,
+        ReleaseWindow::ScheduleComplete,
+    );
+}
