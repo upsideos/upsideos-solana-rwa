@@ -224,24 +224,26 @@ impl TimelockData {
         // unlocked amounts in each period are truncated and round down remainders smaller than the smallest unit
         // unlocking the full amount unlocks any remainder amounts in the final unlock period
         // this is done first to reduce computation
-        let period_for_release_count_in_seconds =
-            period_between_releases_in_seconds * release_count_wo_initital;
-        if seconds_elapsed
-            >= delay_until_first_release_in_seconds
-                .checked_add(period_for_release_count_in_seconds)
-                .unwrap()
-        {
-            return amount as u64;
+        // if the end of the schedule does not fit in u64 seconds, it is never reached
+        let schedule_end_in_seconds = period_between_releases_in_seconds
+            .checked_mul(release_count_wo_initital)
+            .and_then(|period| delay_until_first_release_in_seconds.checked_add(period));
+        if let Some(schedule_end_in_seconds) = schedule_end_in_seconds {
+            if seconds_elapsed >= schedule_end_in_seconds {
+                return amount;
+            }
         }
 
         match seconds_elapsed.checked_sub(delay_until_first_release_in_seconds) {
             None => return 0, // when the time is not passed for first release than we identify as zero balance
             // unlock the initial release if the delay has elapsed
             Some(seconds_elapsed_after_first_release) => {
-                let mut unlocked: u64 = (amount
-                    .checked_mul(initial_release_portion_in_bips as u64)
-                    .unwrap())
-                    / (Self::BIPS_PRECISION as u64);
+                // u128 holds amount * bips and amount * periods for all u64 amounts
+                let amount_wide = amount as u128;
+                let mut unlocked: u128 = amount_wide
+                    .checked_mul(initial_release_portion_in_bips as u128)
+                    .unwrap()
+                    / (Self::BIPS_PRECISION as u128);
 
                 // if at least one period after the delay has passed
                 if seconds_elapsed_after_first_release >= period_between_releases_in_seconds {
@@ -253,17 +255,19 @@ impl TimelockData {
                     // multiplication is applied before division to delay truncating to the smallest unit
                     // this distributes unlocked tokens more evenly across unlock periods
                     // than truncated division followed by multiplication
-                    let locked_amount = amount.checked_sub(unlocked).unwrap();
+                    let locked_amount = amount_wide.checked_sub(unlocked).unwrap();
                     unlocked = unlocked
                         .checked_add(
-                            (locked_amount
-                                .checked_mul(additional_unlocked_periods)
-                                .unwrap() as u64)
-                                / release_count_wo_initital,
+                            locked_amount
+                                .checked_mul(additional_unlocked_periods as u128)
+                                .unwrap()
+                                / (release_count_wo_initital as u128),
                         )
                         .unwrap();
                 }
-                return unlocked;
+                // before the schedule end, additional periods < release count - 1,
+                // so unlocked < amount and the result fits in u64
+                return unlocked.min(amount_wide) as u64;
             }
         }
     }
