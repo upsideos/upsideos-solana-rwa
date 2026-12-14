@@ -57,17 +57,24 @@ pub fn fund_dividends<'info>(
         ctx.accounts.from.key() != ctx.accounts.to.key(),
         DividendsErrorCode::KeysMustNotMatch
     );
+    // Any wallet can transfer the payment token into the distributor account.
+    // Thus the balance can be more than the unclaimed total. Do not require an exact balance.
+    let unclaimed_amount = ctx
+        .accounts
+        .distributor
+        .total_claim_amount
+        .checked_sub(ctx.accounts.distributor.total_amount_claimed)
+        .ok_or(DividendsErrorCode::InvalidFundingAmount)?;
+    let missing_amount = unclaimed_amount.saturating_sub(ctx.accounts.to.amount);
     require!(
-        // Ensure the funded amount exactly matches the total claim amount
-        ctx.accounts.to.amount.checked_add(amount).unwrap()
-            == ctx.accounts.distributor.total_claim_amount,
+        amount <= missing_amount
+            && ctx.accounts.to.amount.saturating_add(amount) >= unclaimed_amount,
         DividendsErrorCode::InvalidFundingAmount
     );
     let mint_data = &ctx.accounts.mint.to_account_info();
     validate_transfer_fee_mint_extension(mint_data)?;
 
     let distributor = &mut ctx.accounts.distributor;
-    let treasury_amount_before = ctx.accounts.to.amount;
 
     let token_program_id = ctx.accounts.token_program.key;
     let source_info = ctx.accounts.from.to_account_info();
@@ -86,9 +93,7 @@ pub fn fund_dividends<'info>(
         decimals,
         &[],
     )?;
-    if treasury_amount_before.checked_add(amount).unwrap() >= distributor.total_claim_amount {
-        distributor.ready_to_claim = true;
-    }
+    distributor.ready_to_claim = true;
 
     emit!(FundedEvent {
         distributor: distributor.key(),
